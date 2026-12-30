@@ -1,6 +1,6 @@
 <script>
-    const W = 1600;
-    const H = 600;
+    import { tick, untrack } from "svelte";
+
     const STORAGE_KEY = "svg-path-editor";
     const COLORS = ["#2563eb", "#dc2626", "#16a34a", "#9333ea", "#ea580c", "#0891b2"];
     const CONTROL_COUNT = { L: 0, Q: 1, C: 2 };
@@ -47,6 +47,126 @@
     let showGrid = $state(true);
     let message = $state("");
     let dError = $state("");
+
+    // ---------- page & zoom ----------
+    const PAGE_KEY = "svg-path-editor:page";
+    const PAGE_PRESETS = [
+        { id: "banner", label: "Wide banner", w: 1600, h: 600 },
+        { id: "hd", label: "HD", w: 1280, h: 720 },
+        { id: "fhd", label: "Full HD", w: 1920, h: 1080 },
+        { id: "4k", label: "4K UHD", w: 3840, h: 2160 },
+        { id: "square", label: "Square post", w: 1080, h: 1080 },
+        { id: "story", label: "Story", w: 1080, h: 1920 },
+        { id: "og", label: "Open Graph", w: 1200, h: 630 },
+        { id: "a4", label: "A4 (96 dpi)", w: 794, h: 1123 },
+        { id: "a5", label: "A5 (96 dpi)", w: 559, h: 794 },
+        { id: "letter", label: "US Letter (96 dpi)", w: 816, h: 1056 },
+        { id: "icon24", label: "Icon", w: 24, h: 24 },
+        { id: "icon512", label: "App icon", w: 512, h: 512 },
+    ];
+    const ZOOM_MIN = 0.05;
+    const ZOOM_MAX = 32;
+    const STAGE_PAD = 40;
+
+    const savedPage = (() => {
+        try { return JSON.parse(localStorage.getItem(PAGE_KEY)) ?? {}; } catch { return {}; }
+    })();
+    let W = $state(savedPage.w > 0 ? savedPage.w : 1600);
+    let H = $state(savedPage.h > 0 ? savedPage.h : 600);
+    let zoom = $state(savedPage.zoom > 0 ? savedPage.zoom : 1);
+
+    $effect(() => {
+        localStorage.setItem(PAGE_KEY, JSON.stringify({ w: W, h: H, zoom }));
+    });
+
+    const presetId = $derived(
+        PAGE_PRESETS.find(p => (p.w === W && p.h === H) || (p.w === H && p.h === W))?.id ?? "custom",
+    );
+
+    let stage;
+    let pan = $state(null);
+    let spaceDown = $state(false);
+
+    const clampSize = v => Math.min(20000, Math.max(1, Math.round(Number(v) || 1)));
+
+    function setPage(w, h) {
+        W = clampSize(w);
+        H = clampSize(h);
+        tick().then(fitZoom);
+    }
+
+    function pickPreset(id) {
+        const p = PAGE_PRESETS.find(p => p.id === id);
+        if (!p) return;
+        // keep the current orientation
+        const portrait = H > W;
+        setPage(portrait ? Math.min(p.w, p.h) : Math.max(p.w, p.h), portrait ? Math.max(p.w, p.h) : Math.min(p.w, p.h));
+    }
+
+    // change zoom while keeping the page point under (cx, cy) fixed on screen
+    async function setZoom(z, cx, cy) {
+        z = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, z));
+        if (z === zoom || !svg) return;
+        const sr = stage.getBoundingClientRect();
+        cx ??= sr.left + sr.width / 2;
+        cy ??= sr.top + sr.height / 2;
+        const before = svg.getBoundingClientRect();
+        const u = (cx - before.left) / zoom;
+        const v = (cy - before.top) / zoom;
+        zoom = z;
+        await tick();
+        const after = svg.getBoundingClientRect();
+        stage.scrollLeft += after.left + u * z - cx;
+        stage.scrollTop += after.top + v * z - cy;
+    }
+
+    const zoomBy = factor => setZoom(zoom * factor);
+
+    function fitZoom() {
+        if (!stage) return;
+        const z = Math.min((stage.clientWidth - STAGE_PAD * 2) / W, (stage.clientHeight - STAGE_PAD * 2) / H);
+        zoom = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, z));
+        tick().then(() => {
+            stage.scrollLeft = (stage.scrollWidth - stage.clientWidth) / 2;
+            stage.scrollTop = (stage.scrollHeight - stage.clientHeight) / 2;
+        });
+    }
+
+    // first visit: fit the page once, after that the size stays fixed
+    $effect(() => {
+        if (!(savedPage.zoom > 0)) untrack(fitZoom);
+    });
+
+    // wheel needs a non-passive listener so Ctrl/⌘ + wheel (and pinch) does not zoom the browser
+    $effect(() => {
+        const onWheel = e => {
+            if (!e.ctrlKey && !e.metaKey) return;
+            e.preventDefault();
+            const delta = Math.max(-30, Math.min(30, e.deltaY));
+            setZoom(zoom * Math.exp(-delta * 0.01), e.clientX, e.clientY);
+        };
+        stage.addEventListener("wheel", onWheel, { passive: false });
+        return () => stage.removeEventListener("wheel", onWheel);
+    });
+
+    function onStagePointerDown(e) {
+        if (!(e.button === 1 || (e.button === 0 && spaceDown))) return;
+        e.preventDefault();
+        e.stopPropagation();
+        stage.setPointerCapture(e.pointerId);
+        pan = { x: e.clientX, y: e.clientY };
+    }
+
+    function onStagePointerMove(e) {
+        if (!pan) return;
+        stage.scrollLeft -= e.clientX - pan.x;
+        stage.scrollTop -= e.clientY - pan.y;
+        pan = { x: e.clientX, y: e.clientY };
+    }
+
+    function onStagePointerUp() {
+        pan = null;
+    }
 
     let svg;
     let drag = null;
@@ -287,7 +407,20 @@
 
     function onKeyDown(e) {
         if (e.target.closest("input, textarea, select")) return;
-        if ((e.metaKey || e.ctrlKey) && e.key === "z") {
+        const mod = e.metaKey || e.ctrlKey;
+        if (e.code === "Space") {
+            e.preventDefault();
+            spaceDown = true;
+        } else if (mod && (e.key === "=" || e.key === "+")) {
+            e.preventDefault();
+            zoomBy(1.25);
+        } else if (mod && e.key === "-") {
+            e.preventDefault();
+            zoomBy(1 / 1.25);
+        } else if (mod && e.key === "0") {
+            e.preventDefault();
+            setZoom(1);
+        } else if (mod && e.key === "z") {
             e.preventDefault();
             undo();
         } else if (selected && (e.key === "Backspace" || e.key === "Delete")) {
@@ -381,6 +514,9 @@
         {:else if name === "code"}<path d="m16 18 6-6-6-6M8 6l-6 6 6 6" />
         {:else if name === "check"}<path d="M20 6 9 17l-5-5" />
         {:else if name === "close"}<path d="M18 6 6 18M6 6l12 12" />
+        {:else if name === "minus"}<path d="M5 12h14" />
+        {:else if name === "fit"}<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" />
+        {:else if name === "rotate"}<rect x="3" y="7" width="12" height="14" rx="2" /><path d="M14 3h3a4 4 0 0 1 4 4v3" /><path d="m18 7 3 3 3-3" />
         {/if}
     </svg>
 {/snippet}
@@ -403,7 +539,7 @@
     </button>
 {/snippet}
 
-<svelte:window onkeydown={onKeyDown} onpointerdown={e => { if (colorMenu !== null && !e.target.closest(".swatch-wrap")) colorMenu = null; }} />
+<svelte:window onkeydown={onKeyDown} onkeyup={e => { if (e.code === "Space") spaceDown = false; }} onblur={() => (spaceDown = false)} onpointerdown={e => { if (colorMenu !== null && !e.target.closest(".swatch-wrap")) colorMenu = null; }} />
 
 <div class={["app", { "right": side === "right" }]}>
     <aside
@@ -511,6 +647,29 @@
             {/if}
 
             <section>
+                <h2>Page</h2>
+                <div class="page-settings">
+                    <select class="preset" value={presetId} onchange={e => pickPreset(e.currentTarget.value)}>
+                        {#each PAGE_PRESETS as p}
+                            <option value={p.id}>{p.label} — {p.w} × {p.h}</option>
+                        {/each}
+                        <option value="custom" disabled>Custom</option>
+                    </select>
+                    <div class="size-row">
+                        <label class="num">
+                            <span>W</span>
+                            <input class="mono" type="number" min="1" max="20000" value={W} onchange={e => setPage(e.currentTarget.value, H)} />
+                        </label>
+                        <label class="num">
+                            <span>H</span>
+                            <input class="mono" type="number" min="1" max="20000" value={H} onchange={e => setPage(W, e.currentTarget.value)} />
+                        </label>
+                        <button class="ghost icon-btn" title="Swap orientation" onclick={() => setPage(H, W)}>{@render icon("rotate", 15)}</button>
+                    </div>
+                </div>
+            </section>
+
+            <section>
                 <h2>Settings</h2>
                 <div class="settings">
                     {@render toggle("Move handles with vertex", moveHandles, v => (moveHandles = v), "link")}
@@ -545,12 +704,31 @@
             <button class={["ghost icon-btn", { "on": snap }]} title="Snap to grid" onclick={() => (snap = !snap)}>{@render icon("magnet")}</button>
             <button class={["ghost icon-btn", { "on": showGrid }]} title="Show grid" onclick={() => (showGrid = !showGrid)}>{@render icon("grid")}</button>
             <span class="divider"></span>
+            <span class="divider"></span>
+            <button class="ghost icon-btn" title="Zoom out (Ctrl/⌘ −)" onclick={() => zoomBy(1 / 1.25)}>{@render icon("minus")}</button>
+            <button class="ghost zoom-label mono" title="Reset to 100% (Ctrl/⌘ 0)" onclick={() => setZoom(1)}>{Math.round(zoom * 100)}%</button>
+            <button class="ghost icon-btn" title="Zoom in (Ctrl/⌘ +)" onclick={() => zoomBy(1.25)}>{@render icon("plus")}</button>
+            <button class="ghost icon-btn" title="Fit page" onclick={fitZoom}>{@render icon("fit")}</button>
+            <span class="divider"></span>
             <button class="ghost icon-btn" title="Undo (Ctrl/⌘+Z)" onclick={undo}>{@render icon("undo")}</button>
         </div>
 
-        <div class="stage">
+        <!-- svelte-ignore a11y_no_static_element_interactions -->
+        <div
+            class={["stage", { "can-pan": spaceDown, "panning": pan }]}
+            bind:this={stage}
+            onpointerdowncapture={onStagePointerDown}
+            onpointermove={onStagePointerMove}
+            onpointerup={onStagePointerUp}
+            onpointercancel={onStagePointerUp}
+            onmousedown={e => { if (e.button === 1) e.preventDefault(); }}
+            onauxclick={e => e.preventDefault()}
+        >
+          <div class="page-wrap" style:padding="{STAGE_PAD}px">
             <svg
                 bind:this={svg}
+                width={W * zoom}
+                height={H * zoom}
                 viewBox="0 0 {W} {H}"
                 onpointerdown={onCanvasPointerDown}
                 onpointermove={onPointerMove}
@@ -561,11 +739,11 @@
             >
                 <defs>
                     <pattern id="grid" width={gridSize} height={gridSize} patternUnits="userSpaceOnUse">
-                        <circle cx="0" cy="0" r="1.1" fill="#cbd5e1" />
+                        <circle cx="0" cy="0" r={1.1 / zoom} fill="#cbd5e1" />
                     </pattern>
                 </defs>
                 <rect width={W} height={H} fill="white" />
-                {#if showGrid}<rect width={W} height={H} fill="url(#grid)" />{/if}
+                {#if showGrid && gridSize * zoom >= 4}<rect width={W} height={H} fill="url(#grid)" />{/if}
 
                 {#each paths as path (path.id)}
                     {#if path.start}
@@ -588,13 +766,14 @@
                             style:--c={selected.color}
                             cx={ref.point.x}
                             cy={ref.point.y}
-                            r={ref.kind === "vertex" ? 7 : 5.5}
+                            r={(ref.kind === "vertex" ? 7 : 5.5) / zoom}
                             onpointerdown={e => onPointPointerDown(e, selected, ref)}
                             oncontextmenu={e => { e.preventDefault(); e.stopPropagation(); if (ref.kind === "vertex") removeVertex(selected, ref.si); }}
                         />
                     {/each}
                 {/if}
             </svg>
+          </div>
         </div>
 
         <div class="shortcuts">
@@ -605,6 +784,8 @@
             <span><kbd>Right-click</kbd> delete</span>
             <span><kbd>L</kbd><kbd>Q</kbd><kbd>C</kbd> type</span>
             <span><kbd>⌫</kbd> remove last</span>
+            <span><kbd>⌘</kbd><kbd>Scroll</kbd> zoom</span>
+            <span><kbd>Space</kbd><kbd>Drag</kbd> pan</span>
         </div>
 
         {#if message}
@@ -724,6 +905,18 @@
     .toggle.on i::after { transform: translateX(12px); }
     .section-head .toggle { font-size: 12px; color: var(--muted); }
 
+    .page-settings { display: flex; flex-direction: column; gap: 8px; }
+    .preset {
+        width: 100%; font: inherit; color: var(--text); padding: 6px 8px;
+        border: 1px solid var(--border); border-radius: 8px; background: var(--panel); cursor: pointer;
+    }
+    .preset:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+    .size-row { display: flex; align-items: center; gap: 8px; }
+    .num { flex: 1; display: flex; align-items: center; gap: 6px; padding: 0 0 0 8px; border: 1px solid var(--border); border-radius: 8px; }
+    .num:focus-within { border-color: var(--accent); }
+    .num span { font-size: 11px; font-weight: 600; color: var(--muted); }
+    .num input { width: 100%; min-width: 0; font-size: 12px; border: none; background: transparent; padding: 6px 8px 6px 0; color: var(--text); }
+    .num input:focus { outline: none; }
     .settings { display: flex; flex-direction: column; gap: 4px; }
     .settings .toggle { width: 100%; }
     .stepper-row { display: flex; align-items: center; justify-content: space-between; padding: 4px 0 4px 23px; }
@@ -784,11 +977,22 @@
     .toolbar .seg { border: none; }
     .divider { width: 1px; height: 22px; background: var(--border); margin: 0 4px; }
 
-    .stage { flex: 1; width: 100%; min-height: 0; display: flex; align-items: center; justify-content: center; }
+    /* fixed-size page: never shrinks with the window, scrolls instead (scrollbars hidden) */
+    .stage {
+        flex: 1; width: 100%; min-height: 0; display: flex; overflow: auto;
+        scrollbar-width: none; -ms-overflow-style: none; overscroll-behavior: contain;
+    }
+    .stage::-webkit-scrollbar { display: none; }
+    .page-wrap { margin: auto; flex-shrink: 0; }
+    .stage.can-pan, .stage.can-pan svg, .stage.can-pan .point, .stage.can-pan .shape { cursor: grab; }
+    .stage.panning, .stage.panning svg, .stage.panning .point, .stage.panning .shape { cursor: grabbing; }
     svg[role="application"] {
-        width: 100%; max-height: 100%; border-radius: var(--radius);
+        border-radius: 3px; flex-shrink: 0;
         box-shadow: var(--shadow); touch-action: none; cursor: crosshair; display: block;
     }
+    .zoom-label { min-width: 54px; padding: 5px 4px; font-size: 12px; color: var(--muted); }
+    .zoom-label:hover { color: var(--text); }
+    .shape, .guide, .point { vector-effect: non-scaling-stroke; }
     .shape { fill: none; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; cursor: pointer; transition: opacity .15s; }
     .shape.dim { opacity: .35; }
     .shape.dim:hover { opacity: .7; }
