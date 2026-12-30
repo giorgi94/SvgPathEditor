@@ -2,7 +2,6 @@ const SVGEditor = (function () {
 
     function dragPoint(point) {
 
-        const root = point.root;
         const element = point.element;
 
         let pos1 = 0, pos2 = 0, pos3 = 0, pos4 = 0;
@@ -19,8 +18,8 @@ const SVGEditor = (function () {
             pos3 = e.clientX;
             pos4 = e.clientY;
 
-            root.onmouseup = closeDragElement;
-            root.onmousemove = elementDrag;
+            document.addEventListener("mouseup", closeDragElement);
+            document.addEventListener("mousemove", elementDrag);
         }
 
         function elementDrag(e) {
@@ -36,8 +35,8 @@ const SVGEditor = (function () {
         }
 
         function closeDragElement() {
-            root.onmouseup = null;
-            root.onmousemove = null;
+            document.removeEventListener("mouseup", closeDragElement);
+            document.removeEventListener("mousemove", elementDrag);
         }
     }
 
@@ -124,11 +123,15 @@ const SVGEditor = (function () {
             let vec = [dots[2][0] - dots[0][0], dots[2][1] - dots[0][1]];
             let vec_len = vec[0] ** 2 + vec[1] ** 2;
 
+            if (vec_len === 0) {
+                return;
+            }
+
             let lam = (- vec[0] * (dots[1][1] - dots[0][1])
                 + vec[1] * (dots[1][0] - dots[0][0])) / vec_len;
 
-            let dx = parseInt(- lam * vec[1]);
-            let dy = parseInt(lam * vec[0]);
+            let dx = Math.round(- lam * vec[1]);
+            let dy = Math.round(lam * vec[0]);
 
             this.move(dx, dy);
 
@@ -144,13 +147,15 @@ const SVGEditor = (function () {
         }
 
         set pos({ x, y }) {
-            this.x = x || this.x;
-            this.y = y || this.y;
+            this.x = Number.isFinite(x) ? x : this.x;
+            this.y = Number.isFinite(y) ? y : this.y;
 
             this.element.setAttribute("cx", this.x);
             this.element.setAttribute("cy", this.y);
 
-            this.path.onChange();
+            if (this.path && this.path.onChange) {
+                this.path.onChange();
+            }
         }
 
 

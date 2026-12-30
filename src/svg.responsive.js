@@ -13,6 +13,9 @@ const SVGResponsivePath = function ({ root, element, breakpoints, bounded = true
                 e.split(",").map(i => parseFloat(i)) : e));
     }
 
+    // interpolation below assumes breakpoints sorted by width, widest first
+    breakpoints = breakpoints.slice().sort((a, b) => b[0] - a[0]);
+
     function onresize() {
         const rootWidth = root.getBoundingClientRect().width;
         const bps = breakpoints.map(b => b[0]);
@@ -44,7 +47,7 @@ const SVGResponsivePath = function ({ root, element, breakpoints, bounded = true
             return [
                 t * b[0] + (1 - t) * a[0],
                 t * b[1] + (1 - t) * a[1],
-            ].map(i => parseInt(i));
+            ].map(v => Math.round(v));
         });
 
 
